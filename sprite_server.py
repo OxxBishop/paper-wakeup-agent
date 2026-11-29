@@ -144,7 +144,7 @@ def render_index_html() -> str:
 
     <div class="card">
       <h2>Bring Your Own Veo / Gemini API Key (Generate Your Own Paper-Craft Film)</h2>
-      <p>Want your own custom paper character, clothes, and setting instead of the bundled default routine? Paste your Google Gemini/Veo API key (or fal.ai key) below—used strictly in-memory for this run, never saved to disk—and the Sprite will paint custom plates, animate them via Veo into an isolated pack (never overwriting Maya&rsquo;s defaults), score them with Lumina SFX + narration, and load your finished custom film straight into the player above.</p>
+      <p>Want your own custom paper character, clothes, and setting instead of the bundled default routine? Paste your Google Gemini/Veo API key (or fal.ai key) below—used strictly in-memory for this run, never saved to disk—and the Sprite will paint custom plates, animate them via Veo into an isolated pack (never overwriting Maya&rsquo;s defaults), score them with Lumina SFX + Lily&rsquo;s narration, load your finished custom film above, and email you the watch link if you enter an email.</p>
       <form id="customForm">
         <div class="grid">
           <div>
@@ -155,14 +155,18 @@ def render_index_html() -> str:
             </select>
           </div>
           <div><label>Your API Key (in-memory only)</label><input name="api_key" type="password" placeholder="AIza... or fal_..." required /></div>
-          <div><label>Hero Name</label><input name="hero" value="Alex" maxlength="24" required /></div>
+          <div><label>Name</label><input name="hero" value="Alex" maxlength="24" required /></div>
+          <div><label>Snoozes</label><input name="snoozes" type="number" min="1" max="12" value="4" required /></div>
+          <div><label>First Meeting</label><input name="meeting" value="Standup" maxlength="32" required /></div>
+          <div><label>Meeting Time</label><input name="meeting_time" value="9:00" maxlength="12" required /></div>
           <div><label>Clips to Generate</label><input name="beats" type="number" min="1" max="5" value="3" /></div>
+          <div><label>Email My Video (Optional)</label><input name="email_to" type="email" placeholder="you@domain.com" maxlength="80" /></div>
         </div>
         <div style="margin-top:12px;">
           <label>Describe Your Paper Character &amp; Outfit</label>
           <input name="character" value="young man in a cozy forest-green knit sweater and dark glasses, faceted hand-cut painted paper sculpture" maxlength="180" required />
         </div>
-        <button id="customBtn" type="submit" style="background:#3a4a6e;">Generate &amp; Assemble My Custom Paper Film &rarr;</button>
+        <button id="customBtn" type="submit" style="background:#3a4a6e;">Generate, Assemble &amp; Email My Custom Paper Film &rarr;</button>
         <div id="customStatus" style="margin-top:12px;font-family:system-ui,sans-serif;font-size:13px;color:#b8d4f4;min-height:20px;"></div>
       </form>
     </div>
@@ -296,7 +300,12 @@ class FilmHandler(http.server.SimpleHTTPRequestHandler):
                 return
             try:
                 from generate_custom import run_custom_pack
+                st = connector_status()
                 hero = str(req.get("hero", "Alex")).strip()[:24] or "Alex"
+                snoozes = max(1, min(12, int(req.get("snoozes", 4))))
+                meeting = str(req.get("meeting", "Standup")).strip()[:32] or "Standup"
+                meeting_time = str(req.get("meeting_time", "9:00")).strip()[:12] or "9:00"
+                email_to = str(req.get("email_to", "")).strip()[:80]
                 pack_id = f"custom_{int(time.time())}"
                 generated, cdir, pdir = run_custom_pack(
                     character, provider, api_key, beat_limit=beats,
@@ -305,12 +314,19 @@ class FilmHandler(http.server.SimpleHTTPRequestHandler):
                 cmd = [
                     sys.executable, str(ROOT / "run_daily.py"),
                     "--hero", hero,
+                    "--snoozes", str(snoozes),
+                    "--meeting", meeting,
+                    "--meeting-time", meeting_time,
                     "--clips-dir", str(cdir),
                     "--plates-dir", str(pdir),
                     "--out-name", pack_id,
                     "--only-available",
                     "--no-vertical",
                 ]
+                if email_to and "@" in email_to:
+                    cmd.extend(["--to", email_to])
+                    if st["email"]:
+                        cmd.append("--send-email")
                 subprocess.run(cmd, check=True, timeout=240)
                 manifest = json.loads((OUT_DIR / "manifest.json").read_text(encoding="utf-8"))
                 body = json.dumps({"ok": True, "generated": generated, **manifest}).encode("utf-8")
