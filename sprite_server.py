@@ -6,6 +6,7 @@ Features:
     the Sprite render their own tailored, voiced paper wake-up film live!
   - Live Sprites Connector status indicators (ElevenLabs TTS, Email Delivery)
 """
+import datetime as dt
 import functools
 import html
 import http.server
@@ -21,7 +22,84 @@ from narrator import load_env_key
 
 ROOT = Path(__file__).resolve().parent
 OUT_DIR = ROOT / "out"
+ALARM_FILE = OUT_DIR / "alarm_schedule.json"
 RENDER_LOCK = threading.Lock()
+
+
+def load_alarm_config() -> dict:
+    default = {
+        "enabled": False,
+        "wake_time": "07:30",
+        "utc_offset": 1,
+        "hero": "Maya",
+        "snoozes": 4,
+        "meeting": "Standup",
+        "meeting_time": "9:00",
+        "email_to": "",
+        "edition": "full",
+        "last_fired_date": "",
+    }
+    if ALARM_FILE.exists():
+        try:
+            saved = json.loads(ALARM_FILE.read_text(encoding="utf-8"))
+            default.update(saved)
+        except Exception:
+            pass
+    return default
+
+
+def save_alarm_config(cfg: dict) -> dict:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ALARM_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
+def trigger_alarm_run(cfg: dict) -> dict:
+    """Execute the daily wake-up film render & email delivery for a saved alarm schedule."""
+    st = connector_status()
+    cmd = [
+        sys.executable, str(ROOT / "run_daily.py"),
+        "--hero", str(cfg.get("hero", "Maya"))[:24] or "Maya",
+        "--snoozes", str(max(1, min(12, int(cfg.get("snoozes", 4))))),
+        "--meeting", str(cfg.get("meeting", "Standup"))[:32] or "Standup",
+        "--meeting-time", str(cfg.get("meeting_time", "9:00"))[:12] or "9:00",
+        "--edition", str(cfg.get("edition", "full")),
+        "--only-available",
+        "--no-vertical",
+    ]
+    email_to = str(cfg.get("email_to", "")).strip()
+    if email_to and "@" in email_to:
+        cmd.extend(["--to", email_to])
+        if st["email"]:
+            cmd.append("--send-email")
+    subprocess.run(cmd, check=True, timeout=240)
+    return json.loads((OUT_DIR / "manifest.json").read_text(encoding="utf-8"))
+
+
+def alarm_daemon_loop():
+    """Background alarm clock loop: while Sprite is warm, fires once daily at the scheduled HH:MM."""
+    while True:
+        try:
+            cfg = load_alarm_config()
+            if cfg.get("enabled") and cfg.get("wake_time"):
+                offset = int(cfg.get("utc_offset", 0))
+                now_local = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=offset)
+                today_str = now_local.strftime("%Y-%m-%d")
+                hhmm = now_local.strftime("%H:%M")
+                if hhmm == cfg["wake_time"] and cfg.get("last_fired_date") != today_str:
+                    if RENDER_LOCK.acquire(blocking=False):
+                        try:
+                            print(f"[alarm] Firing daily wake-up alarm for {cfg['hero']} at {hhmm} ({today_str})", flush=True)
+                            trigger_alarm_run(cfg)
+                            cfg["last_fired_date"] = today_str
+                            save_alarm_config(cfg)
+                        except Exception as e:
+                            print(f"[alarm] run error: {e}", flush=True)
+                        finally:
+                            RENDER_LOCK.release()
+        except Exception as e:
+            print(f"[alarm] loop error: {e}", flush=True)
+        time.sleep(25)
 
 
 def connector_status() -> dict:
@@ -54,9 +132,11 @@ def render_index_html() -> str:
         "video_9x16": "maya_wakeup_9x16.mp4",
     }
     st = connector_status()
+    alarm = load_alarm_config()
     v16 = html.escape(m.get("video_16x9") or "maya_wakeup_16x9.mp4")
     v9 = html.escape(m.get("video_9x16") or "maya_wakeup_9x16.mp4")
     cache_q = int(time.time())
+    alarm_checked = "checked" if alarm.get("enabled") else ""
 
     def pill(label, active):
         bg = "#2b4a36" if active else "#2a2730"
@@ -118,6 +198,32 @@ def render_index_html() -> str:
     </div>
 
     <div class="card">
+      <h2>Set Daily Wake-Up Alarm (Persistent Sprite Schedule + Live Browser Alarm)</h2>
+      <p>Schedule your morning wake-up time on this Sprite. When the clock hits your wake-up time, it auto-plays your voiced paper film right in this browser tab (if armed) and fires <code>POST /api/cron-wakeup</code> to render &amp; email a fresh morning cut via the Resend Sprites Connector. <em>(Because Sprites sleep when idle, pair with any free cron hitting <code>POST /api/cron-wakeup</code> to wake &amp; email you every morning automatically.)</em></p>
+      <form id="alarmForm">
+        <div class="grid">
+          <div><label>Wake-Up Time</label><input name="wake_time" type="time" value="{html.escape(str(alarm.get('wake_time', '07:30')))}" required /></div>
+          <div><label>UTC Offset (hrs)</label><input name="utc_offset" type="number" min="-12" max="14" value="{int(alarm.get('utc_offset', 1))}" required /></div>
+          <div><label>Name</label><input name="hero" value="{html.escape(str(alarm.get('hero', 'Maya')))}" maxlength="24" required /></div>
+          <div><label>Snoozes</label><input name="snoozes" type="number" min="1" max="12" value="{int(alarm.get('snoozes', 4))}" required /></div>
+          <div><label>First Meeting</label><input name="meeting" value="{html.escape(str(alarm.get('meeting', 'Standup')))}" maxlength="32" required /></div>
+          <div><label>Meeting Time</label><input name="meeting_time" value="{html.escape(str(alarm.get('meeting_time', '9:00')))}" maxlength="12" required /></div>
+          <div><label>Email Wake-Up Link</label><input name="email_to" type="email" value="{html.escape(str(alarm.get('email_to', '')))}" placeholder="you@domain.com" maxlength="80" /></div>
+          <div style="display:flex;align-items:flex-end;gap:8px;padding-bottom:8px;">
+            <input id="alarmEnabled" name="enabled" type="checkbox" style="width:auto;" {alarm_checked} />
+            <label for="alarmEnabled" style="margin:0;cursor:pointer;">Alarm Armed</label>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
+          <button id="alarmBtn" type="submit" style="background:#7a2e22;">Save Wake-Up Alarm &rarr;</button>
+          <button id="testAlarmBtn" type="button" style="background:#2d3d35;">Test Alarm Trigger Now</button>
+          <span id="alarmCountdown" style="margin-top:16px;font-family:system-ui,sans-serif;font-size:13px;color:#c6f0d2;"></span>
+        </div>
+        <div id="alarmStatus" style="margin-top:10px;font-family:system-ui,sans-serif;font-size:13px;color:#e6b67c;min-height:18px;"></div>
+      </form>
+    </div>
+
+    <div class="card">
       <h2>Try Your Own Morning (Live Sprite Render)</h2>
       <p>Enter any name, snooze count, and first meeting. The Sprite voices a deadpan Nat Geo Wild narration via the ElevenLabs Sprites Connector, scores every beat with Lumina SFX &amp; CC0 foley, renders a fresh Coraline-graded film, and can email you the watch link via the Email Sprites Connector.</p>
       <form id="genForm">
@@ -172,6 +278,81 @@ def render_index_html() -> str:
     </div>
   </div>
 <script>
+let armedAlarmTime = {json.dumps(alarm.get("wake_time", "07:30") if alarm.get("enabled") else "")};
+let lastBrowserFire = "";
+function tickAlarmClock() {{
+  const cd = document.getElementById('alarmCountdown');
+  if (!armedAlarmTime) {{ cd.textContent = 'Alarm disarmed'; return; }}
+  const now = new Date();
+  const [hh, mm] = armedAlarmTime.split(':').map(Number);
+  const target = new Date(now);
+  target.setHours(hh, mm, 0, 0);
+  const curKey = now.toDateString() + ' ' + armedAlarmTime;
+  if (now.getHours() === hh && now.getMinutes() === mm && lastBrowserFire !== curKey) {{
+    lastBrowserFire = curKey;
+    cd.textContent = 'ALARM FIRING!';
+    const player = document.getElementById('player');
+    player.currentTime = 0;
+    player.muted = false;
+    player.play().catch(() => {{}});
+    return;
+  }}
+  if (target <= now) target.setDate(target.getDate() + 1);
+  const diff = Math.max(0, Math.floor((target - now) / 1000));
+  const h = String(Math.floor(diff / 3600)).padStart(2, '0');
+  const m = String(Math.floor((diff % 3600) / 60)).padStart(2, '0');
+  const s = String(diff % 60).padStart(2, '0');
+  cd.textContent = 'Next wake-up alarm in ' + h + ':' + m + ':' + s;
+}}
+setInterval(tickAlarmClock, 1000);
+tickAlarmClock();
+
+document.getElementById('alarmForm').addEventListener('submit', async (e) => {{
+  e.preventDefault();
+  const st = document.getElementById('alarmStatus');
+  const fd = new FormData(e.target);
+  const body = Object.fromEntries(fd.entries());
+  body.enabled = document.getElementById('alarmEnabled').checked;
+  try {{
+    const res = await fetch('/api/alarm', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(body),
+    }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not save alarm');
+    armedAlarmTime = data.enabled ? data.wake_time : '';
+    tickAlarmClock();
+    st.textContent = data.enabled
+      ? 'Alarm armed for ' + data.wake_time + ' (UTC' + (data.utc_offset >= 0 ? '+' : '') + data.utc_offset + '). Saved persistently on Sprite!'
+      : 'Alarm saved (currently disarmed).';
+  }} catch (err) {{
+    st.textContent = 'Error: ' + err.message;
+  }}
+}});
+
+document.getElementById('testAlarmBtn').addEventListener('click', async () => {{
+  const btn = document.getElementById('testAlarmBtn');
+  const st = document.getElementById('alarmStatus');
+  btn.disabled = true;
+  st.textContent = 'Triggering daily alarm webhook (/api/cron-wakeup)...';
+  try {{
+    const res = await fetch('/api/cron-wakeup', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: '{{}}' }});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Alarm trigger failed');
+    const q = Date.now();
+    const player = document.getElementById('player');
+    player.src = '/' + data.video_16x9 + '?v=' + q;
+    player.load();
+    player.play().catch(() => {{}});
+    st.textContent = 'Alarm fired! Fresh cut rendered (' + data.duration_s + 's) and loaded above.';
+  }} catch (err) {{
+    st.textContent = 'Error: ' + err.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}});
+
 document.getElementById('customForm').addEventListener('submit', async (e) => {{
   e.preventDefault();
   const btn = document.getElementById('customBtn');
@@ -254,7 +435,15 @@ class FilmHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
         if clean_path == "/health":
-            body = json.dumps({"ok": True, "connectors": connector_status()}).encode("utf-8")
+            body = json.dumps({"ok": True, "connectors": connector_status(), "alarm": load_alarm_config()}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if clean_path == "/api/alarm":
+            body = json.dumps(load_alarm_config()).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -266,15 +455,65 @@ class FilmHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?", 1)[0]
-        if route not in ("/api/render", "/api/generate-custom"):
+        if route not in ("/api/render", "/api/generate-custom", "/api/alarm", "/api/cron-wakeup"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(min(length, 8192))
+        raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
         try:
-            req = json.loads(raw.decode("utf-8"))
+            req = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
             self.send_error(400, "Invalid JSON")
+            return
+
+        if route == "/api/alarm":
+            cur = load_alarm_config()
+            cur.update({
+                "enabled": bool(req.get("enabled", False)),
+                "wake_time": str(req.get("wake_time", cur["wake_time"])).strip()[:5] or "07:30",
+                "utc_offset": max(-12, min(14, int(req.get("utc_offset", cur["utc_offset"])))),
+                "hero": str(req.get("hero", cur["hero"])).strip()[:24] or "Maya",
+                "snoozes": max(1, min(12, int(req.get("snoozes", cur["snoozes"])))),
+                "meeting": str(req.get("meeting", cur["meeting"])).strip()[:32] or "Standup",
+                "meeting_time": str(req.get("meeting_time", cur["meeting_time"])).strip()[:12] or "9:00",
+                "email_to": str(req.get("email_to", cur["email_to"])).strip()[:80],
+            })
+            saved = save_alarm_config(cur)
+            body = json.dumps(saved).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if route == "/api/cron-wakeup":
+            if not RENDER_LOCK.acquire(blocking=False):
+                body = json.dumps({"error": "Another render is already in progress."}).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            try:
+                cfg = load_alarm_config()
+                manifest = trigger_alarm_run(cfg)
+                body = json.dumps({"ok": True, "alarm": cfg, **manifest}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as e:
+                body = json.dumps({"error": str(e)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                RENDER_LOCK.release()
             return
 
         if route == "/api/generate-custom":
@@ -402,6 +641,7 @@ class FilmHandler(http.server.SimpleHTTPRequestHandler):
 def main():
     port = int(os.environ.get("PORT", "8080"))
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=alarm_daemon_loop, daemon=True).start()
     handler = functools.partial(FilmHandler, directory=str(OUT_DIR))
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
     print(f"Paper Wake-Up Film server listening on http://0.0.0.0:{port}", flush=True)
